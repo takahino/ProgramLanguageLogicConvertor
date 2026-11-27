@@ -142,17 +142,22 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <h2>使用方法</h2>
  *
  * <pre>
- * java -jar cpp-to-csharp.jar &lt;入力C++ファイル&gt; [ルールディレクトリ]
+ * java -jar cpp-to-csharp.jar [--discover] [出力オプション] &lt;入力C++ファイル&gt; [ルールディレクトリ]
  * </pre>
  *
  * <ul>
  * <li>入力ファイル: 変換対象の C++ ソースファイルパス</li>
  * <li>ルールディレクトリ (省略可): ルールファイルのディレクトリ。省略時はクラスパス上の rules/ を使用</li>
+ * <li>出力オプション (省略時はすべて出力): {@code --no-report}（.report.txt）、{@code --no-html}（.report.html /
+ * .phases.html）、{@code --no-treedump}、{@code --no-units}（_units/）、{@code --no-json}</li>
  * </ul>
  */
 public class Main {
 
 	private static final Logger LOG = LoggerFactory.getLogger(Main.class);
+
+	private static final String USAGE = "使用方法: cpp-to-csharp [--discover] [--no-report] [--no-html] [--no-treedump]"
+			+ " [--no-units] [--no-json] <入力C++ファイル> [ルールディレクトリ]";
 
 	/**
 	 * エントリポイント。
@@ -165,15 +170,18 @@ public class Main {
 		LOG.info("=== cpp2csharp 起動 ===");
 
 		if (args.length < 1) {
-			LOG.error("使用方法: cpp-to-csharp <入力C++ファイル> [ルールディレクトリ]");
+			LOG.error(USAGE);
 			System.exit(1);
 		}
 
 		List<String> argList = new ArrayList<>(List.of(args));
 		boolean discoverMode = argList.remove("--discover");
+		ConversionOutputWriter.OutputSelection outputSelection = new ConversionOutputWriter.OutputSelection(
+				!argList.remove("--no-report"), !argList.remove("--no-html"), !argList.remove("--no-treedump"),
+				!argList.remove("--no-units"), !argList.remove("--no-json"));
 
 		if (argList.isEmpty()) {
-			LOG.error("使用方法: cpp-to-csharp <入力C++ファイル> [ルールディレクトリ]");
+			LOG.error(USAGE);
 			System.exit(1);
 		}
 
@@ -219,7 +227,7 @@ public class Main {
 			return;
 		}
 
-		ConversionOutputWriter writer = new ConversionOutputWriter();
+		ConversionOutputWriter writer = new ConversionOutputWriter(".cs", outputSelection);
 		// レポート出力用にメインルールをフラット化
 		List<ConversionRule> allMainRules = ruleSet.mainPhaseSpecs().stream().flatMap(s -> s.rules().stream()).toList();
 

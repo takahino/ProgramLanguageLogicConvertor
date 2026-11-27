@@ -117,7 +117,6 @@ package io.github.takahino.cpp2csharp.converter;
 import io.github.takahino.cpp2csharp.comby.CombyEngine;
 import io.github.takahino.cpp2csharp.comby.CombyRule;
 import io.github.takahino.cpp2csharp.comby.CombyTransformer;
-import io.github.takahino.cpp2csharp.grammar.CPP14Lexer;
 import io.github.takahino.cpp2csharp.grammar.CPP14Parser;
 import io.github.takahino.cpp2csharp.matcher.CppParserFactory;
 import io.github.takahino.cpp2csharp.matcher.ReceiverAstValidator;
@@ -134,7 +133,6 @@ import io.github.takahino.cpp2csharp.transform.strategy.RightmostFirstSelectionS
 import io.github.takahino.cpp2csharp.tree.AstNode;
 import io.github.takahino.cpp2csharp.tree.ParseTreeDumper;
 
-import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -275,18 +273,12 @@ public class CppToCSharpConverter {
 		LOGGER.info("C++ → C# 3パス変換を開始します (pre={}, main={}, post={} フェーズ, comby={} フェーズ)", ruleSet.prePhases().size(),
 				ruleSet.mainPhaseSpecs().size(), ruleSet.postPhases().size(), ruleSet.combyPhases().size());
 
-		// Step 1: ANTLR4 でパース
-		CPP14Lexer lexer = new CPP14Lexer(CharStreams.fromString(cppSource));
-		CommonTokenStream tokenStream = new CommonTokenStream(lexer);
-		CPP14Parser parser = new CPP14Parser(tokenStream);
-
-		CollectingErrorListener errorListener = new CollectingErrorListener();
-		parser.removeErrorListeners();
-		parser.addErrorListener(errorListener);
-		lexer.removeErrorListeners();
-		lexer.addErrorListener(errorListener);
-
-		ParseTree parseTree = parser.translationUnit();
+		// Step 1: ANTLR4 でパース（SLL → LL の 2 段階）
+		CppParserFactory.ParsedTranslationUnit parsed = CppParserFactory.parseTranslationUnit(cppSource);
+		CommonTokenStream tokenStream = parsed.tokenStream();
+		CPP14Parser parser = parsed.parser();
+		CollectingErrorListener errorListener = parsed.errors();
+		ParseTree parseTree = parsed.tree();
 
 		if (errorListener.hasErrors()) {
 			LOGGER.warn("パースエラーが発生しました: " + errorListener.getErrors());
@@ -568,19 +560,12 @@ public class CppToCSharpConverter {
 		int totalRules = rulesByPhase.stream().mapToInt(List::size).sum();
 		LOGGER.info("C++ → C# 変換を開始します (フェーズ数: " + rulesByPhase.size() + ", ルール数: " + totalRules + ")");
 
-		// Step 1: ANTLR4 でパース
-		CPP14Lexer lexer = new CPP14Lexer(CharStreams.fromString(cppSource));
-		CommonTokenStream tokenStream = new CommonTokenStream(lexer);
-		CPP14Parser parser = new CPP14Parser(tokenStream);
-
-		// エラーリスナーを追加
-		CollectingErrorListener errorListener = new CollectingErrorListener();
-		parser.removeErrorListeners();
-		parser.addErrorListener(errorListener);
-		lexer.removeErrorListeners();
-		lexer.addErrorListener(errorListener);
-
-		ParseTree parseTree = parser.translationUnit();
+		// Step 1: ANTLR4 でパース（SLL → LL の 2 段階）
+		CppParserFactory.ParsedTranslationUnit parsed = CppParserFactory.parseTranslationUnit(cppSource);
+		CommonTokenStream tokenStream = parsed.tokenStream();
+		CPP14Parser parser = parsed.parser();
+		CollectingErrorListener errorListener = parsed.errors();
+		ParseTree parseTree = parsed.tree();
 
 		if (errorListener.hasErrors()) {
 			LOGGER.warn("パースエラーが発生しました: " + errorListener.getErrors());

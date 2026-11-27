@@ -114,7 +114,6 @@
 
 package io.github.takahino.cpp2csharp.matcher;
 
-import java.util.Set;
 
 /**
  * トークン列の括弧深さを追跡するステートフルヘルパー。
@@ -130,8 +129,6 @@ import java.util.Set;
  */
 final class BracketDepthTracker {
 
-	private static final Set<String> OPEN_BRACKETS = Set.of("(", "[", "{");
-	private static final Set<String> CLOSE_BRACKETS = Set.of(")", "]", "}");
 
 	private int depth = 0;
 
@@ -143,9 +140,9 @@ final class BracketDepthTracker {
 	 * @return {@code false} iff depth 0 で閉じ括弧に遭遇した（アンダーフロー）
 	 */
 	boolean track(String token) {
-		if (OPEN_BRACKETS.contains(token)) {
+		if (BracketTokens.isOpen(token)) {
 			depth++;
-		} else if (CLOSE_BRACKETS.contains(token)) {
+		} else if (BracketTokens.isClose(token)) {
 			if (depth > 0) {
 				depth--;
 			} else {

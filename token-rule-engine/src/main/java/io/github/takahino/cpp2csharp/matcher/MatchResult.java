@@ -121,8 +121,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * パターンマッチングの結果を保持するクラス。
@@ -132,12 +130,6 @@ import java.util.regex.Pattern;
  * </p>
  */
 public final class MatchResult {
-
-	private static final Pattern ABSTRACT_PARAM_PATTERN = Pattern.compile("ABSTRACT_PARAM(\\d{2})");
-
-	private static final Pattern ABSTRACT_TOKEN_PATTERN = Pattern.compile("ABSTRACT_TOKEN(\\d{2})");
-
-	private static final Pattern RECEIVER_PATTERN = Pattern.compile("\\b" + ConversionToken.RECEIVER_TOKEN + "\\b");
 
 	/** マッチしたルール */
 	private final ConversionRule rule;
@@ -241,6 +233,14 @@ public final class MatchResult {
 	}
 
 	/**
+	 * 位置だけを {@code delta} ずらしたマッチを返す（差分再マッチで、置換より後ろのキャッシュを補正するため）。
+	 * キャプチャはトークン文字列で持っているので補正不要。
+	 */
+	public MatchResult shifted(int delta) {
+		return delta == 0 ? this : new MatchResult(rule, captures, startIndex + delta, endIndex + delta);
+	}
+
+	/**
 	 * ルールの to テンプレートを ABSTRACT_PARAM・RECEIVER のキャプチャで展開した文字列を返す。
 	 *
 	 * @return 展開後の置換テキスト
@@ -261,15 +261,72 @@ public final class MatchResult {
 	public static String expandToTemplate(String template, Map<Integer, List<String>> captures) {
 		if (template == null)
 			return "";
-		String result = ABSTRACT_PARAM_PATTERN.matcher(template).replaceAll(mr -> Matcher
-				.quoteReplacement(String.join(" ", captures.getOrDefault(Integer.parseInt(mr.group(1)), List.of()))));
-		result = ABSTRACT_TOKEN_PATTERN.matcher(result).replaceAll(
-				mr -> Matcher.quoteReplacement(String.join(" ", captures.getOrDefault(
-						ConversionToken.ABSTRACT_TOKEN_CAPTURE_BASE + Integer.parseInt(mr.group(1)), List.of()))));
+		// 置換のたびに呼ばれるため、正規表現の replaceAll ではなく手書きの走査で展開する。
+		// 置換は従来どおり 3 段階を順に行う（前段で展開したキャプチャの中身も後段の置換対象になる挙動を保つ）。
+		String result = replaceNumbered(template, "ABSTRACT_PARAM", 0, captures);
+		result = replaceNumbered(result, "ABSTRACT_TOKEN", ConversionToken.ABSTRACT_TOKEN_CAPTURE_BASE, captures);
 		List<String> receiverCapture = captures.getOrDefault(ConversionToken.RECEIVER_CAPTURE_KEY, List.of());
-		result = RECEIVER_PATTERN.matcher(result)
-				.replaceAll(Matcher.quoteReplacement(String.join(" ", receiverCapture)));
-		return result;
+		return replaceWord(result, ConversionToken.RECEIVER_TOKEN, String.join(" ", receiverCapture));
+	}
+
+	/**
+	 * {@code prefix} の直後に ASCII 数字 2 桁が続く箇所（正規表現 {@code prefix(\d{2})} と同じ）を、
+	 * キー {@code keyBase + 数値} のキャプチャで置き換える。
+	 */
+	private static String replaceNumbered(String s, String prefix, int keyBase, Map<Integer, List<String>> captures) {
+		int i = s.indexOf(prefix);
+		if (i < 0) {
+			return s;
+		}
+		StringBuilder b = new StringBuilder(s.length() + 16);
+		int from = 0;
+		while (i >= 0) {
+			int d = i + prefix.length();
+			if (d + 2 <= s.length() && isAsciiDigit(s.charAt(d)) && isAsciiDigit(s.charAt(d + 1))) {
+				int n = (s.charAt(d) - '0') * 10 + (s.charAt(d + 1) - '0');
+				b.append(s, from, i).append(String.join(" ", captures.getOrDefault(keyBase + n, List.of())));
+				from = d + 2;
+				i = s.indexOf(prefix, from);
+			} else {
+				// 正規表現と同じく、一致しなかった位置の次から探し直す
+				i = s.indexOf(prefix, i + 1);
+			}
+		}
+		return b.append(s, from, s.length()).toString();
+	}
+
+	/**
+	 * 単語境界で囲まれた {@code word}（正規表現 {@code \bword\b} と同じ）を {@code replacement} で置き換える。
+	 * 単語文字は JDK 19 以降の {@code \b} と同じ ASCII の {@code [a-zA-Z0-9_]}（JDK 25 で確認済み）。
+	 */
+	private static String replaceWord(String s, String word, String replacement) {
+		int i = s.indexOf(word);
+		if (i < 0) {
+			return s;
+		}
+		StringBuilder b = new StringBuilder(s.length() + 16);
+		int from = 0;
+		while (i >= 0) {
+			int end = i + word.length();
+			boolean boundaryBefore = i == 0 || !isAsciiWordChar(s.charAt(i - 1));
+			boolean boundaryAfter = end == s.length() || !isAsciiWordChar(s.charAt(end));
+			if (boundaryBefore && boundaryAfter) {
+				b.append(s, from, i).append(replacement);
+				from = end;
+				i = s.indexOf(word, from);
+			} else {
+				i = s.indexOf(word, i + 1);
+			}
+		}
+		return b.append(s, from, s.length()).toString();
+	}
+
+	private static boolean isAsciiDigit(char c) {
+		return c >= '0' && c <= '9';
+	}
+
+	private static boolean isAsciiWordChar(char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isAsciiDigit(c) || c == '_';
 	}
 
 	@Override

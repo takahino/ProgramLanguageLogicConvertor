@@ -152,8 +152,33 @@ import java.util.stream.Stream;
  */
 public class ConversionOutputWriter {
 
+	/**
+	 * 変換後コード（.cs）以外に、どのファイルを出力するか。
+	 *
+	 * <p>
+	 * <strong>なぜ追加したか</strong>: 大きな入力では HTML レポートの差分計算やファイル書き込みが処理時間の多くを占める。
+	 * 必要な出力だけに絞れるようにする（CLI の {@code --no-html} 等）。
+	 * </p>
+	 *
+	 * @param report
+	 *            {@code .report.txt}
+	 * @param html
+	 *            {@code .report.html} と {@code .phases.html}
+	 * @param treedump
+	 *            {@code .treedump.txt}
+	 * @param units
+	 *            {@code _units/}
+	 * @param json
+	 *            {@code .json}（関数単位）
+	 */
+	public record OutputSelection(boolean report, boolean html, boolean treedump, boolean units, boolean json) {
+		/** すべて出力する（既定）。 */
+		public static final OutputSelection ALL = new OutputSelection(true, true, true, true, true);
+	}
+
 	private final String outputExtension;
 	private final Pattern basenamePattern;
+	private final OutputSelection selection;
 
 	/**
 	 * コンストラクタ。出力拡張子はデフォルト .cs。
@@ -169,8 +194,21 @@ public class ConversionOutputWriter {
 	 *            出力ファイルの拡張子（例: ".cs"）
 	 */
 	public ConversionOutputWriter(String outputExtension) {
+		this(outputExtension, OutputSelection.ALL);
+	}
+
+	/**
+	 * コンストラクタ。出力拡張子と出力するファイルを指定する。
+	 *
+	 * @param outputExtension
+	 *            出力ファイルの拡張子（例: ".cs"）
+	 * @param selection
+	 *            出力するファイル
+	 */
+	public ConversionOutputWriter(String outputExtension, OutputSelection selection) {
 		this.outputExtension = outputExtension != null ? outputExtension : ".cs";
 		this.basenamePattern = Pattern.compile(Pattern.quote(this.outputExtension) + "$");
+		this.selection = selection != null ? selection : OutputSelection.ALL;
 	}
 
 	/**
@@ -222,19 +260,24 @@ public class ConversionOutputWriter {
 
 		// 変換レポートを保存（入力と同じディレクトリ）
 		String basename = basenamePattern.matcher(outputPath.getFileName().toString()).replaceFirst("");
-		Path reportPath = outputPath.getParent().resolve(basename + ".report.txt");
-		Files.writeString(reportPath, buildReport(basename, cppSource, result, allRules), StandardCharsets.UTF_8);
+		Path reportPath = null;
+		if (selection.report()) {
+			reportPath = outputPath.getParent().resolve(basename + ".report.txt");
+			Files.writeString(reportPath, buildReport(basename, cppSource, result, allRules), StandardCharsets.UTF_8);
+		}
 
-		// diff HTML レポートを保存
-		Path htmlPath = outputPath.getParent().resolve(basename + ".report.html");
-		DiffReportGenerator.generate(inputPath, outputPath, reportPath, htmlPath, result);
+		if (selection.html()) {
+			// diff HTML レポートを保存（.report.txt を出力しないときは、以前の実行で残った古いものを読まないよう null を渡す）
+			Path htmlPath = outputPath.getParent().resolve(basename + ".report.html");
+			DiffReportGenerator.generate(inputPath, outputPath, reportPath, htmlPath, result);
 
-		// フェーズ変換ジャーニー HTML を保存
-		writePhaseJourneyHtml(outputPath.resolveSibling(basename + ".phases.html"), result);
+			// フェーズ変換ジャーニー HTML を保存
+			writePhaseJourneyHtml(outputPath.resolveSibling(basename + ".phases.html"), result);
+		}
 
 		// 木ダンプを保存（ルール設計デバッグ用）
 		String treeDump = result.getInitialTreeDump();
-		if (treeDump != null) {
+		if (selection.treedump() && treeDump != null) {
 			Path treedumpPath = outputPath.getParent().resolve(basename + ".treedump.txt");
 			Files.writeString(treedumpPath, treeDump, StandardCharsets.UTF_8);
 		}
@@ -243,7 +286,7 @@ public class ConversionOutputWriter {
 		// .cpp.txt = MAIN 入力（PRE後）、.cs.txt = MAIN 出力。N 番号共通で diff 可能
 		List<String> unitDumps = result.getUnitSourceDumps();
 		List<String> unitOutputDumps = result.getUnitOutputDumps();
-		if (!unitDumps.isEmpty() || !unitOutputDumps.isEmpty()) {
+		if (selection.units() && (!unitDumps.isEmpty() || !unitOutputDumps.isEmpty())) {
 			Path unitsDir = outputPath.getParent().resolve("_units");
 			Files.createDirectories(unitsDir);
 			for (int i = 0; i < unitDumps.size(); i++) {
@@ -258,7 +301,7 @@ public class ConversionOutputWriter {
 
 		// 関数単位 JSON を出力（basename.json）
 		List<FunctionUnitEntry> entries = result.getFunctionUnitEntries();
-		if (!entries.isEmpty()) {
+		if (selection.json() && !entries.isEmpty()) {
 			Path jsonPath = outputPath.getParent().resolve(basename + ".json");
 			Files.writeString(jsonPath, buildFunctionUnitJson(entries), StandardCharsets.UTF_8);
 		}

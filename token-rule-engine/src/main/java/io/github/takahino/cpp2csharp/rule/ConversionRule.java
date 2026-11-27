@@ -242,8 +242,20 @@ public final class ConversionRule {
 	 * @return 期待する引数個数、または -1（フィルタ対象外）
 	 */
 	public int getArgumentCount() {
-		return RulePatternParser.parseArgumentCount(fromTokens);
+		// 選択戦略が全マッチに対して毎パス呼ぶため、初回に計算した値を使い回す（Rust 版の Rule::argument_count と同じ）。
+		// fromTokens は不変なので結果も不変。int の読み書きは不可分で、競合しても同じ値を書くだけなので同期は不要。
+		int n = argumentCount;
+		if (n == ARGUMENT_COUNT_UNCOMPUTED) {
+			n = RulePatternParser.parseArgumentCount(fromTokens);
+			argumentCount = n;
+		}
+		return n;
 	}
+
+	private static final int ARGUMENT_COUNT_UNCOMPUTED = Integer.MIN_VALUE;
+
+	/** {@link #getArgumentCount} のキャッシュ。 */
+	private int argumentCount = ARGUMENT_COUNT_UNCOMPUTED;
 
 	@Override
 	public String toString() {

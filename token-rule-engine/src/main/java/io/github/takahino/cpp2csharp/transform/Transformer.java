@@ -183,6 +183,21 @@ public class Transformer {
 	/** 最大変換パス数（テスト用に指定可能） */
 	private final int maxPasses;
 
+	/**
+	 * 差分再マッチを使うか（既定 true）。{@code -Dcpp2csharp.incremental=false} で従来の全件再マッチに戻す。
+	 * 結果は同じで、速度比較と検証のために切り替えられるようにしている。
+	 */
+	private static final boolean INCREMENTAL = Boolean
+			.parseBoolean(System.getProperty("cpp2csharp.incremental", "true"));
+
+	/** 開始位置 1 つ分のマッチ結果と、その試行が読んだトークンの最大位置。 */
+	private static final class StartCache {
+		List<MatchResult> matches = List.of();
+		int hi;
+	}
+
+	/** ユニットごとに作る PatternMatcher へ渡すため保持する（null 可）。 */
+	private final ReceiverValidator receiverValidator;
 	private final PatternMatcher patternMatcher;
 	private final MatchSelectionStrategy selectionStrategy;
 
@@ -245,6 +260,7 @@ public class Transformer {
 	 */
 	public Transformer(int maxPasses, MatchSelectionStrategy selectionStrategy, ReceiverValidator receiverValidator) {
 		this.maxPasses = maxPasses;
+		this.receiverValidator = receiverValidator;
 		this.patternMatcher = new PatternMatcher(receiverValidator);
 		this.selectionStrategy = selectionStrategy;
 	}
@@ -363,7 +379,53 @@ public class Transformer {
 	 */
 	public List<AstNode> processUnitReturnNodes(List<AstNode> initialTokenNodes,
 			List<List<ConversionRule>> rulesByPhase, Map<Integer, List<String>> commentsBeforeToken) {
+		UnitOutcome outcome = processUnitIsolated(initialTokenNodes, rulesByPhase, commentsBeforeToken);
+		mergeUnitOutcome(outcome);
+		return outcome.nodes();
+	}
+
+	/**
+	 * 1 ユニット分の変換結果。{@code applied} の sequence はユニット内の連番（1 始まり）で、
+	 * {@link #mergeUnitOutcome} が全体の連番に振り直す。
+	 */
+	public record UnitOutcome(List<AstNode> nodes, List<TransformError> errors, List<AppliedTransform> applied,
+			List<String> snapshots) {
+	}
+
+	/**
+	 * ユニットの結果を、処理した順に Transformer の状態（errors / appliedTransforms / スナップショット）へ加える。
+	 *
+	 * <p>
+	 * ユニットを並列に変換しても、この呼び出しを元のユニット順に行えば、順に処理した場合と同じ状態になる。
+	 * </p>
+	 */
+	public void mergeUnitOutcome(UnitOutcome outcome) {
+		for (AppliedTransform a : outcome.applied()) {
+			sequence++;
+			appliedTransforms.add(a.withSequence(sequence));
+		}
+		errors.addAll(outcome.errors());
+		mainPhaseSnapshots.addAll(outcome.snapshots());
+	}
+
+	/**
+	 * 1 ユニットを変換し、結果をユニット内に閉じて返す（Transformer の状態は変えない）。
+	 *
+	 * <p>
+	 * <strong>なぜ分けたか</strong>: 関数ユニットどうしは独立しているので並列に変換できる（Rust 版と同じ）。
+	 * 状態を持つ {@link PatternMatcher}（差分再マッチ用の hi、試行中のキャプチャ、索引キャッシュ）は呼び出しごとに作り、
+	 * 曖昧マッチなどのエラーもユニット内のリストに記録する。共有するのは読み取り専用のルール・コメントマップと、
+	 * スレッドセーフな選択戦略・ReceiverValidator だけ。結果は {@link #mergeUnitOutcome} で元の順に合わせる。
+	 * </p>
+	 */
+	public UnitOutcome processUnitIsolated(List<AstNode> initialTokenNodes, List<List<ConversionRule>> rulesByPhase,
+			Map<Integer, List<String>> commentsBeforeToken) {
 		List<AstNode> tokenNodes = new ArrayList<>(initialTokenNodes);
+		PatternMatcher matcher = new PatternMatcher(receiverValidator);
+		List<TransformError> unitErrors = new ArrayList<>();
+		List<AppliedTransform> unitApplied = new ArrayList<>();
+		List<String> unitSnapshots = new ArrayList<>();
+		int unitSequence = 0;
 
 		for (int phaseIndex = 0; phaseIndex < rulesByPhase.size(); phaseIndex++) {
 			List<ConversionRule> phaseRules = rulesByPhase.get(phaseIndex);
@@ -371,12 +433,54 @@ public class Transformer {
 				continue;
 			}
 
-			MatchSelectionContext selectionContext = createSelectionContext();
+			MatchSelectionContext selectionContext = createSelectionContext(unitErrors);
 			boolean exitedNormally = false;
+			// トークン文字列（splice に合わせてその場で更新し、毎パス作り直さない）
+			ArrayList<String> liveTokens = new ArrayList<>(tokenNodes.size());
+			for (AstNode n : tokenNodes) {
+				liveTokens.add(n.getText());
+			}
+			// 行番号が単調なら buildLineContent は二分探索で行の範囲だけを見る。splice は単調性を崩さない
+			// （置換ノードは置換範囲の先頭トークンの行を引き継ぐ）ので、フェーズの最初に 1 回だけ確かめればよい
+			boolean linesMonotone = isLineMonotone(tokenNodes);
+			// 差分再マッチ用: 開始位置ごとのキャッシュと、再マッチする開始位置
+			ArrayList<StartCache> cache = null;
+			int[] dirty = null;
+			int lastMatchCount = 0;
+			if (INCREMENTAL) {
+				cache = new ArrayList<>(tokenNodes.size());
+				for (int s = 0; s < tokenNodes.size(); s++) {
+					cache.add(new StartCache());
+				}
+				dirty = new int[liveTokens.size()];
+				for (int s = 0; s < dirty.length; s++) {
+					dirty[s] = s;
+				}
+			}
 			for (int pass = 0; pass < maxPasses; pass++) {
-				List<String> tokens = tokenNodes.stream().map(AstNode::getText).toList();
-
-				List<MatchResult> allMatches = patternMatcher.matchAll(phaseRules, tokens);
+				List<String> tokens = liveTokens;
+				List<MatchResult> allMatches;
+				if (INCREMENTAL) {
+					for (int s : dirty) {
+						StartCache c = new StartCache();
+						List<MatchResult> found = new ArrayList<>(1);
+						c.hi = matcher.matchAt(phaseRules, tokens, s, found);
+						c.matches = found.isEmpty() ? List.of() : found;
+						cache.set(s, c);
+					}
+					// 開始位置順・位置内はルール試行順に並べる（matchAll と同じ順序）。
+					// 件数はパスごとにほとんど変わらないので、前回の件数で容量を確保して拡張コピーを避ける
+					ArrayList<MatchResult> flat = new ArrayList<>(lastMatchCount + 8);
+					for (StartCache c : cache) {
+						if (!c.matches.isEmpty()) {
+							flat.addAll(c.matches);
+						}
+					}
+					lastMatchCount = flat.size();
+					allMatches = flat;
+				} else {
+					allMatches = matcher.matchAll(phaseRules, tokens);
+				}
 				if (allMatches.isEmpty()) {
 					exitedNormally = true;
 					break;
@@ -390,7 +494,7 @@ public class Transformer {
 				}
 
 				MatchResult best = decision.match();
-				sequence++;
+				unitSequence++;
 				String matchedNode = String.join(" ", tokens.subList(best.getStartIndex(), best.getEndIndex()));
 				String transformedTo = best.getExpandedToTemplate();
 				String ruleFrom = best.getRule().getFromTokens().stream().map(t -> t.getValue())
@@ -401,9 +505,9 @@ public class Transformer {
 				if (best.getStartIndex() < tokenNodes.size()) {
 					sourceLine = tokenNodes.get(best.getStartIndex()).getLine();
 					if (sourceLine > 0) {
-						lineBefore = buildLineContent(tokenNodes, sourceLine, -1, -1, null);
-						lineAfter = buildLineContent(tokenNodes, sourceLine, best.getStartIndex(), best.getEndIndex(),
-								transformedTo);
+						lineBefore = buildLineContent(tokenNodes, linesMonotone, sourceLine, -1, -1, null);
+						lineAfter = buildLineContent(tokenNodes, linesMonotone, sourceLine, best.getStartIndex(),
+								best.getEndIndex(), transformedTo);
 					}
 				}
 				String strategyLabel = decision.fallbackUsed()
@@ -413,12 +517,21 @@ public class Transformer {
 				int endIdx = best.getEndIndex();
 				List<Integer> mergedIdsList = tokenNodes.subList(startIdx, endIdx).stream().map(AstNode::getId)
 						.toList();
-				appliedTransforms.add(new AppliedTransform(sequence, phaseIndex, best.getRule().getSourceFile(),
+				unitApplied.add(new AppliedTransform(unitSequence, phaseIndex, best.getRule().getSourceFile(),
 						ruleFrom, best.getRule().getToTemplate(), matchedNode, transformedTo, sourceLine, lineBefore,
 						lineAfter, decision.selectedStrategy(), decision.fallbackFromStrategy(),
 						decision.reasonSummary(), decision.selectionDetails(), startIdx, endIdx, mergedIdsList));
 
-				tokenNodes = splice(tokenNodes, best);
+				int newCount = transformedTo != null && !transformedTo.isEmpty() ? 1 : 0;
+				int oldLen = liveTokens.size();
+				spliceInPlace(tokenNodes, startIdx, endIdx, transformedTo);
+				liveTokens.subList(startIdx, endIdx).clear();
+				if (newCount == 1) {
+					liveTokens.add(startIdx, transformedTo);
+				}
+				if (INCREMENTAL) {
+					dirty = updateCache(cache, startIdx, endIdx, newCount, oldLen);
+				}
 
 				LOGGER.info(String.format("変換適用 [フェーズ%d][%s]: [%s] → [%s]", phaseIndex + 1, strategyLabel, matchedNode,
 						best.getRule().getToTemplate()));
@@ -430,18 +543,17 @@ public class Transformer {
 			}
 
 			if (!exitedNormally) {
-				List<String> remainingTokens = tokenNodes.stream().map(AstNode::getText).toList();
-				List<MatchResult> remainingMatches = patternMatcher.matchAll(phaseRules, remainingTokens);
+				List<MatchResult> remainingMatches = matcher.matchAll(phaseRules, liveTokens);
 				if (!remainingMatches.isEmpty()) {
 					String msg = String.format("パス上限 (%d) に到達しました。%d 件のマッチが未変換です。", maxPasses, remainingMatches.size());
-					errors.add(new TransformError(TransformError.ErrorType.PASS_LIMIT_REACHED, msg, remainingMatches));
+					unitErrors.add(new TransformError(TransformError.ErrorType.PASS_LIMIT_REACHED, msg, remainingMatches));
 					LOGGER.error(msg);
 				}
 			}
-			mainPhaseSnapshots.add(buildOutput(tokenNodes, commentsBeforeToken));
+			unitSnapshots.add(buildOutput(tokenNodes, commentsBeforeToken));
 		}
 
-		return tokenNodes;
+		return new UnitOutcome(tokenNodes, unitErrors, unitApplied, unitSnapshots);
 	}
 
 	/**
@@ -482,6 +594,7 @@ public class Transformer {
 			return;
 		}
 		List<MatchResult> matches = patternMatcher.matchAllForDiagnostic(allRules, tokens);
+		boolean linesMonotone = isLineMonotone(tokenNodes);
 		Set<String> seen = new LinkedHashSet<>();
 		for (MatchResult m : matches) {
 			int start = m.getStartIndex();
@@ -495,7 +608,8 @@ public class Transformer {
 					.collect(Collectors.joining(" "));
 			String expandedTo = m.getExpandedToTemplate();
 			String matchedText = String.join(" ", tokens.subList(start, Math.min(end, tokens.size())));
-			String lineContent = lineNumber > 0 ? buildLineContent(tokenNodes, lineNumber, -1, -1, null) : "";
+			String lineContent = lineNumber > 0 ? buildLineContent(tokenNodes, linesMonotone, lineNumber, -1, -1, null)
+					: "";
 			String dedupKey = lineNumber + "|" + start + "|" + end + "|" + ruleSource + "|" + ruleFrom;
 			if (seen.contains(dedupKey)) {
 				continue;
@@ -523,6 +637,8 @@ public class Transformer {
 			return;
 		}
 		Set<String> seen = new LinkedHashSet<>();
+		// 「ルール数 × 全開始位置」の走査になるので、トークン列を一度だけ整数 ID に置き換えて比較を軽くする
+		PatternMatcher.InternedTokens interned = new PatternMatcher.InternedTokens(tokens);
 
 		for (ConversionRule rule : allRules) {
 			int patternSize = rule.getFromTokens().size();
@@ -530,7 +646,7 @@ public class Transformer {
 				continue; // 1トークンルールはニアミス判定不可
 			}
 			for (int startIdx = 0; startIdx < tokens.size(); startIdx++) {
-				int depth = patternMatcher.tryMatchGetDepth(rule, tokens, startIdx);
+				int depth = patternMatcher.tryMatchGetDepth(rule, interned, startIdx);
 				// ニアミス条件: 末尾1トークン手前まで一致 (depth == patternSize - 1)
 				// かつ最低2トークン以上一致している
 				if (depth < 2 || depth != patternSize - 1) {
@@ -562,33 +678,80 @@ public class Transformer {
 	 * 先頭マッチトークンの streamIndex・行・列を継承することで、 コメント復元とレポート行表示を維持する。
 	 * </p>
 	 */
-	private List<AstNode> splice(List<AstNode> tokenNodes, MatchResult match) {
-		int start = match.getStartIndex();
-		int end = match.getEndIndex();
-		AstNode firstMatched = tokenNodes.get(start);
-		int streamIndex = firstMatched.getStreamIndex();
-		int line = firstMatched.getLine();
-		int column = firstMatched.getColumn();
-		int id = firstMatched.getId();
-
-		String expanded = match.getExpandedToTemplate();
-		List<AstNode> result = new ArrayList<>(tokenNodes.size() - (end - start) + 1);
-		result.addAll(tokenNodes.subList(0, start));
-		if (expanded != null && !expanded.isEmpty()) {
-			result.add(AstNode.tokenNodeWithId(expanded, line, column, id, streamIndex));
+	/**
+	 * 置換 {@code [a, b)} → {@code newCount} 個（0 か 1）のトークンに合わせてキャッシュを更新し、次のパスで再マッチする開始位置を返す。
+	 *
+	 * <ul>
+	 * <li>{@code s < a} で読んだ範囲が a に届かないもの: そのまま使う（読んだトークンが変わっていない）</li>
+	 * <li>{@code s < a} で a 以降まで読んでいたもの: 再マッチ（関数の先頭から始まる試行でも対象になる）</li>
+	 * <li>置換で生まれた位置と、置換直後の位置（RECEIVER が直前の 1 トークンを見るため）: 再マッチ</li>
+	 * <li>それより後ろ: 位置をずらすだけ（試行は開始位置より前を、直前の 1 トークンしか見ない）</li>
+	 * </ul>
+	 */
+	private static int[] updateCache(ArrayList<StartCache> cache, int a, int b, int newCount, int oldLen) {
+		int removed = b - a;
+		int delta = newCount - removed;
+		int newLen = oldLen + delta;
+		int[] buf = new int[a + newCount + 1];
+		int n = 0;
+		for (int s = 0; s < a; s++) {
+			if (cache.get(s).hi >= a) {
+				buf[n++] = s;
+			}
 		}
-		result.addAll(tokenNodes.subList(end, tokenNodes.size()));
-		return result;
+		for (int s = a; s < a + newCount; s++) {
+			buf[n++] = s;
+		}
+		for (int i = b + 1; i < oldLen; i++) {
+			StartCache c = cache.get(i);
+			if (delta != 0 && !c.matches.isEmpty()) {
+				List<MatchResult> moved = new ArrayList<>(c.matches.size());
+				for (MatchResult m : c.matches) {
+					moved.add(m.shifted(delta));
+				}
+				c.matches = moved;
+			}
+			// 末尾まで読んでいた（hi == oldLen）ものは、新しい末尾まで読んだことになる
+			c.hi = c.hi >= oldLen ? newLen : c.hi + delta;
+		}
+		if (b < oldLen) {
+			cache.set(b, new StartCache());
+			buf[n++] = a + newCount;
+		}
+		cache.subList(a, b).clear();
+		for (int k = 0; k < newCount; k++) {
+			cache.add(a, new StartCache());
+		}
+		return java.util.Arrays.copyOf(buf, n);
+	}
+
+	/**
+	 * {@code [start, end)} を展開結果の 1 ノード（空なら 0 ノード）に置き換える。先頭トークンの位置情報と id を引き継ぐ。
+	 *
+	 * <p>
+	 * 置換のたびに新しいリストを作るとトークン数に比例する確保とコピーが毎回走るため、リストの中で範囲だけを差し替える。
+	 * </p>
+	 */
+	private static void spliceInPlace(List<AstNode> tokenNodes, int start, int end, String expanded) {
+		AstNode firstMatched = tokenNodes.get(start);
+		AstNode replacement = expanded != null && !expanded.isEmpty()
+				? AstNode.tokenNodeWithId(expanded, firstMatched.getLine(), firstMatched.getColumn(),
+						firstMatched.getId(), firstMatched.getStreamIndex())
+				: null;
+		tokenNodes.subList(start, end).clear();
+		if (replacement != null) {
+			tokenNodes.add(start, replacement);
+		}
 	}
 
 	/**
 	 * マッチ選択戦略が曖昧マッチを報告するためのコンテキストを生成する。
 	 */
-	private MatchSelectionContext createSelectionContext() {
+	private static MatchSelectionContext createSelectionContext(List<TransformError> sink) {
 		return (ambiguousMatches, contextTokens) -> {
 			String msg = String.format("曖昧なマッチが %d 件見つかりました (変換を行いません): %s", ambiguousMatches.size(), contextTokens);
 			LOGGER.error(msg);
-			errors.add(new TransformError(TransformError.ErrorType.AMBIGUOUS_MATCH, msg, ambiguousMatches));
+			sink.add(new TransformError(TransformError.ErrorType.AMBIGUOUS_MATCH, msg, ambiguousMatches));
 		};
 	}
 
@@ -702,11 +865,41 @@ public class Transformer {
 	 *            置換テキスト
 	 * @return 行の文字列（スペース区切り）
 	 */
-	private String buildLineContent(List<AstNode> tokenNodes, int lineNum, int replaceStart, int replaceEnd,
-			String replacement) {
+	private static boolean isLineMonotone(List<AstNode> tokenNodes) {
+		for (int i = 1; i < tokenNodes.size(); i++) {
+			if (tokenNodes.get(i - 1).getLine() > tokenNodes.get(i).getLine()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * 行番号が単調なトークン列で、{@code lineNum} 行目の最初のトークンの位置を二分探索で返す。
+	 */
+	private static int firstIndexOfLine(List<AstNode> tokenNodes, int lineNum) {
+		int lo = 0;
+		int hi = tokenNodes.size();
+		while (lo < hi) {
+			int mid = (lo + hi) >>> 1;
+			if (tokenNodes.get(mid).getLine() < lineNum) {
+				lo = mid + 1;
+			} else {
+				hi = mid;
+			}
+		}
+		return lo;
+	}
+
+	private String buildLineContent(List<AstNode> tokenNodes, boolean linesMonotone, int lineNum, int replaceStart,
+			int replaceEnd, String replacement) {
 		List<String> parts = new ArrayList<>();
-		int i = 0;
+		// 行番号が単調なら該当行の範囲だけを見る（置換のたびに全トークンを走査しないため）。結果は全走査と同じ
+		int i = linesMonotone ? firstIndexOfLine(tokenNodes, lineNum) : 0;
 		while (i < tokenNodes.size()) {
+			if (linesMonotone && tokenNodes.get(i).getLine() > lineNum) {
+				break;
+			}
 			AstNode node = tokenNodes.get(i);
 			if (node.getLine() != lineNum) {
 				i++;

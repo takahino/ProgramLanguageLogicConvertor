@@ -121,6 +121,7 @@ import org.antlr.v4.runtime.tree.ParseTree;
 import org.antlr.v4.runtime.tree.TerminalNode;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 /**
@@ -151,6 +152,7 @@ public final class ParseTreeDumper {
 	 * @return ダンプ文字列
 	 */
 	public String dump(ParseTree tree, String[] ruleNames, CommonTokenStream tokenStream) {
+		subtreeTexts.clear();
 		StringBuilder sb = new StringBuilder();
 		sb.append("--- フラットトークン列 (パターンマッチ対象) ---\n");
 		List<String> tokens = extractDefaultChannelTokens(tokenStream);
@@ -263,24 +265,50 @@ public final class ParseTreeDumper {
 	 * ノードのサブツリーに含まれる全 TerminalNode のテキストをスペース区切りで返す（EOF を除く）。
 	 */
 	private String getSubtreeText(ParseTree node) {
-		if (node instanceof TerminalNode terminal) {
-			int type = terminal.getSymbol().getType();
-			return type == Token.EOF ? "" : terminal.getText();
-		}
-		List<String> tokens = new ArrayList<>();
-		collectTerminalTexts(node, tokens);
-		return String.join(" ", tokens);
+		return subtreeText(node).text();
 	}
 
-	private void collectTerminalTexts(ParseTree node, List<String> result) {
+	/** サブツリーのテキストと、含まれる（EOF 以外の）TerminalNode の数。 */
+	private record SubtreeText(String text, int terminals) {
+	}
+
+	/**
+	 * ノードごとのサブツリーテキストのメモ。
+	 *
+	 * <p>
+	 * <strong>なぜメモするか</strong>: dumpNode は各ノードで自分・子・孫のテキストを求めるため、従来は同じサブツリーを
+	 * 何度も末端まで走査していた。子のテキストから 1 回ずつ組み立てて使い回す（Rust 版の treedump と同じ）。
+	 * 子のテキストを「TerminalNode を 1 つ以上含む子だけ」スペースで連結すれば、末端のテキストを直接連結した結果と一致する。
+	 * </p>
+	 */
+	private final IdentityHashMap<ParseTree, SubtreeText> subtreeTexts = new IdentityHashMap<>();
+
+	private SubtreeText subtreeText(ParseTree node) {
+		SubtreeText cached = subtreeTexts.get(node);
+		if (cached != null) {
+			return cached;
+		}
+		SubtreeText result;
 		if (node instanceof TerminalNode terminal) {
-			if (terminal.getSymbol().getType() != Token.EOF) {
-				result.add(terminal.getText());
+			result = terminal.getSymbol().getType() == Token.EOF ? new SubtreeText("", 0)
+					: new SubtreeText(terminal.getText(), 1);
+		} else {
+			StringBuilder sb = new StringBuilder();
+			int terminals = 0;
+			for (int i = 0; i < node.getChildCount(); i++) {
+				SubtreeText child = subtreeText(node.getChild(i));
+				if (child.terminals() == 0) {
+					continue;
+				}
+				if (terminals > 0) {
+					sb.append(' ');
+				}
+				sb.append(child.text());
+				terminals += child.terminals();
 			}
-			return;
+			result = new SubtreeText(sb.toString(), terminals);
 		}
-		for (int i = 0; i < node.getChildCount(); i++) {
-			collectTerminalTexts(node.getChild(i), result);
-		}
+		subtreeTexts.put(node, result);
+		return result;
 	}
 }

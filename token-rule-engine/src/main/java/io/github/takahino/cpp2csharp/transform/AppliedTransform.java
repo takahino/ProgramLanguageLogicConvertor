@@ -174,4 +174,13 @@ public record AppliedTransform(int sequence, int phaseIndex, String ruleSource, 
 		this(sequence, phaseIndex, ruleSource, ruleFrom, "", matchedNode, transformedTo, sourceLineNumber, "", "", "",
 				null, "", null, -1, -1, List.of());
 	}
+
+	/**
+	 * sequence だけを差し替えた複製を返す（ユニット単位で変換した結果を全体の連番に振り直すため）。
+	 */
+	public AppliedTransform withSequence(int newSequence) {
+		return new AppliedTransform(newSequence, phaseIndex, ruleSource, ruleFrom, ruleTo, matchedNode, transformedTo,
+				sourceLineNumber, lineBefore, lineAfter, selectedStrategy, fallbackFrom, selectionReason,
+				selectionDetails, startIndex, endIndex, mergedIds);
+	}
 }

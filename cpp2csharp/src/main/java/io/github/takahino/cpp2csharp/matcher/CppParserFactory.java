@@ -116,6 +116,7 @@ package io.github.takahino.cpp2csharp.matcher;
 
 import io.github.takahino.cpp2csharp.grammar.CPP14Lexer;
 import io.github.takahino.cpp2csharp.grammar.CPP14Parser;
+import io.github.takahino.cpp2csharp.rule.CollectingErrorListener;
 import io.github.takahino.cpp2csharp.rule.LanguageLexerFactory;
 
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -123,6 +124,9 @@ import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.Lexer;
+import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
+import org.antlr.v4.runtime.tree.ParseTree;
 
 /**
  * CPP14Lexer / CPP14Parser インスタンスの生成を集約するファクトリ。
@@ -169,6 +173,54 @@ public final class CppParserFactory {
 	 *            fill 済みのトークンストリーム
 	 * @return 設定済みの {@link CPP14Parser}
 	 */
+	/**
+	 * translationUnit のパース結果。{@code errors} は lexer と parser の構文エラー（発生順）。
+	 */
+	public record ParsedTranslationUnit(CommonTokenStream tokenStream, CPP14Parser parser, ParseTree tree,
+			CollectingErrorListener errors) {
+	}
+
+	/**
+	 * C++ ソースを translationUnit としてパースする（SLL → LL の 2 段階）。
+	 *
+	 * <p>
+	 * <strong>なぜ 2 段階か</strong>: LL 予測は全文脈を見るため遅い。まず高速な SLL 予測 + {@link BailErrorStrategy}
+	 * で試し、構文エラーなく通れば LL と同じ木が得られる（ANTLR の性質）。SLL で失敗した場合と lexer がエラーを出した場合は、
+	 * lexer から作り直して従来どおり LL 予測・既定のエラー回復でパースし直す。lexer から作り直すのは、lexer と parser
+	 * のエラーが報告される順序まで従来と同じにするため。
+	 * </p>
+	 */
+	public static ParsedTranslationUnit parseTranslationUnit(String source) {
+		CPP14Lexer sllLexer = new CPP14Lexer(CharStreams.fromString(source));
+		CollectingErrorListener sllErrors = new CollectingErrorListener();
+		sllLexer.removeErrorListeners();
+		sllLexer.addErrorListener(sllErrors);
+		CommonTokenStream sllTokens = new CommonTokenStream(sllLexer);
+		CPP14Parser sllParser = new CPP14Parser(sllTokens);
+		sllParser.removeErrorListeners();
+		sllParser.setErrorHandler(new BailErrorStrategy());
+		sllParser.getInterpreter().setPredictionMode(PredictionMode.SLL);
+		try {
+			ParseTree tree = sllParser.translationUnit();
+			if (!sllErrors.hasErrors()) {
+				return new ParsedTranslationUnit(sllTokens, sllParser, tree, sllErrors);
+			}
+		} catch (ParseCancellationException e) {
+			// SLL で構文エラー: 下で LL によりやり直す
+		}
+
+		CPP14Lexer lexer = new CPP14Lexer(CharStreams.fromString(source));
+		CommonTokenStream tokenStream = new CommonTokenStream(lexer);
+		CPP14Parser parser = new CPP14Parser(tokenStream);
+		CollectingErrorListener errorListener = new CollectingErrorListener();
+		parser.removeErrorListeners();
+		parser.addErrorListener(errorListener);
+		lexer.removeErrorListeners();
+		lexer.addErrorListener(errorListener);
+		ParseTree tree = parser.translationUnit();
+		return new ParsedTranslationUnit(tokenStream, parser, tree, errorListener);
+	}
+
 	static CPP14Parser createParser(CommonTokenStream tokenStream) {
 		tokenStream.seek(0);
 		CPP14Parser parser = new CPP14Parser(tokenStream);

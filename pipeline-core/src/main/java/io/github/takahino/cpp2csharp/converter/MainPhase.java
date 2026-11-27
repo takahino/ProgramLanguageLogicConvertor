@@ -158,6 +158,13 @@ public class MainPhase implements ConversionPhase {
 
 	private static final Logger LOGGER = LoggerFactory.getLogger(MainPhase.class);
 
+	/**
+	 * 関数ユニットを並列に変換するか（既定 true）。{@code -Dcpp2csharp.parallelUnits=false} で順に処理する。
+	 * 結果は同じで、検証と速度比較のために切り替えられるようにしている。
+	 */
+	private static final boolean PARALLEL_UNITS = Boolean
+			.parseBoolean(System.getProperty("cpp2csharp.parallelUnits", "true"));
+
 	private final List<MainPhaseSubPhase> mainPhaseSpecs;
 	private final List<DynamicRuleSpec> dynamicSpecs;
 	private final Transformer transformer;
@@ -286,16 +293,21 @@ public class MainPhase implements ConversionPhase {
 				List<String> phaseUnitOutputDumps = new ArrayList<>();
 				List<UnitLabel> phaseUnitLabels = new ArrayList<>();
 
-				for (TokenUnit unit : units) {
-					if (unit.tokens().isEmpty()) {
-						continue;
-					}
-					List<AstNode> unitResult = transformer.processUnitReturnNodes(unit.tokens(), List.of(subPhaseRules),
-							currentComments);
-					phaseResult.addAll(unitResult);
+				// ユニット（関数）どうしは独立しているので並列に変換し、結果は元のユニット順にマージする
+				// （連番・エラー・スナップショットの順序は順に処理した場合と同じになる。ログの出力順だけは入れ替わりうる）
+				List<TokenUnit> work = units.stream().filter(u -> !u.tokens().isEmpty()).toList();
+				Map<Integer, List<String>> unitComments = currentComments;
+				List<List<ConversionRule>> unitRules = List.of(subPhaseRules);
+				List<Transformer.UnitOutcome> outcomes = (PARALLEL_UNITS && work.size() > 1 ? work.parallelStream()
+						: work.stream())
+						.map(u -> transformer.processUnitIsolated(u.tokens(), unitRules, unitComments)).toList();
+				for (int u = 0; u < work.size(); u++) {
+					Transformer.UnitOutcome outcome = outcomes.get(u);
+					transformer.mergeUnitOutcome(outcome);
+					phaseResult.addAll(outcome.nodes());
 					// 全ユニット（gap/body）の変換後テキストを収集
-					phaseUnitOutputDumps.add(transformer.buildOutput(unitResult, currentComments));
-					phaseUnitLabels.add(unit.label());
+					phaseUnitOutputDumps.add(transformer.buildOutput(outcome.nodes(), currentComments));
+					phaseUnitLabels.add(work.get(u).label());
 				}
 
 				currentTokenNodes = phaseResult;

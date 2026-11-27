@@ -125,7 +125,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.function.Predicate;
 
 /**
@@ -196,6 +195,46 @@ public class PatternMatcher {
 	 * 括弧始まりの式などもレシーバーとして許可する（診断候補の網羅用）。
 	 */
 	private boolean diagnosticMode = false;
+
+	/**
+	 * 直近の {@link #matchAt} の試行で読んだトークンの最大位置（{@code tokens.size()} は「末尾まで読んだ」）。
+	 *
+	 * <p>
+	 * <strong>なぜ追加したか</strong>: 1 つの開始位置の試行結果は、その位置から hi までのトークン（と RECEIVER
+	 * が見る直前の 1 トークン）だけで決まる。Transformer はこれを記録し、置換箇所まで読んでいなかった開始位置の
+	 * 結果を次のパスでも使い回す（差分再マッチ）。大きめに記録するのは安全側（再マッチが増えるだけ）。
+	 * </p>
+	 */
+	private int hi;
+
+	private void touch(int i) {
+		if (i > hi) {
+			hi = i;
+		}
+	}
+
+	/**
+	 * 開始位置 {@code startIdx} で全候補ルールを試し、成功したマッチを {@code out} に追加する。
+	 *
+	 * @return この位置の試行全体で読んだトークンの最大位置
+	 */
+	public int matchAt(List<ConversionRule> rules, List<String> tokens, int startIdx, List<MatchResult> out) {
+		hi = startIdx;
+		if (rules.isEmpty()) {
+			return hi;
+		}
+		RuleIndex index = buildIndex(rules);
+		List<ConversionRule> concrete = index.concreteHead().get(tokens.get(startIdx));
+		if (concrete != null) {
+			for (ConversionRule rule : concrete) {
+				tryMatch(rule, rule.getFromTokens(), tokens, startIdx).ifPresent(out::add);
+			}
+		}
+		for (ConversionRule rule : index.abstractHead()) {
+			tryMatch(rule, rule.getFromTokens(), tokens, startIdx).ifPresent(out::add);
+		}
+		return hi;
+	}
 
 	/**
 	 * 全てのルールをトークンリストに対して試行し、マッチ結果を全て返す。
@@ -325,13 +364,79 @@ public class PatternMatcher {
 	 */
 	private Optional<MatchResult> tryMatch(ConversionRule rule, List<ConversionToken> pattern, List<String> tokens,
 			int startIdx) {
-		Map<Integer, List<String>> captures = new HashMap<>();
-		int endIdx = matchRecursive(pattern, 0, tokens, startIdx, captures);
+		caps.clear();
+		int endIdx = matchRecursive(pattern, 0, tokens, startIdx);
 		if (endIdx < 0) {
 			return Optional.empty();
 		}
+		// 成功したときだけ、従来の「キー → トークン列のコピー」形式に変換する（公開 API は変えない）
+		Map<Integer, List<String>> captures = new HashMap<>();
+		for (int i = 0; i < caps.len; i++) {
+			captures.put(caps.key(i), new ArrayList<>(tokens.subList(caps.start(i), caps.end(i))));
+		}
 		return Optional.of(new MatchResult(rule, captures, startIdx, endIdx));
 	}
+
+	/** {@link #tryGroupReference} の戻り値: 未キャプチャ（探索を続ける）。 */
+	private static final int NOT_CAPTURED = Integer.MIN_VALUE;
+
+	/**
+	 * 試行中のキャプチャ（キー・開始位置・終了位置）のスタック。
+	 *
+	 * <p>
+	 * <strong>なぜこの形か</strong>: 従来は候補ごとにキャプチャ表（HashMap）とトークン列（ArrayList）をコピーしていた。
+	 * 候補の大半は失敗して捨てられるため、確保と GC が照合の主な負荷になっていた。位置だけを積み、失敗したら
+	 * {@link #truncate} で長さを戻す（Rust 版の {@code match_from} と同じ方式）。トークン列は試行中に変化しないので、
+	 * 位置で持っても内容で持っても結果は同じ。
+	 * </p>
+	 */
+	private static final class CaptureStack {
+		private int[] data = new int[24];
+		int len;
+
+		void clear() {
+			len = 0;
+		}
+
+		void push(int key, int start, int end) {
+			if ((len + 1) * 3 > data.length) {
+				data = java.util.Arrays.copyOf(data, data.length * 2);
+			}
+			data[len * 3] = key;
+			data[len * 3 + 1] = start;
+			data[len * 3 + 2] = end;
+			len++;
+		}
+
+		void truncate(int newLen) {
+			len = newLen;
+		}
+
+		int key(int i) {
+			return data[i * 3];
+		}
+
+		int start(int i) {
+			return data[i * 3 + 1];
+		}
+
+		int end(int i) {
+			return data[i * 3 + 2];
+		}
+
+		/** キーの位置を返す。なければ -1。 */
+		int find(int key) {
+			for (int i = 0; i < len; i++) {
+				if (data[i * 3] == key) {
+					return i;
+				}
+			}
+			return -1;
+		}
+	}
+
+	/** 試行中のキャプチャ。PatternMatcher はスレッドセーフでない（{@link #hi} と同じ）。 */
+	private final CaptureStack caps = new CaptureStack();
 
 	/**
 	 * 再帰的なパターンマッチング。
@@ -348,12 +453,9 @@ public class PatternMatcher {
 	 *            フラットトークンリスト
 	 * @param tokIdx
 	 *            現在のトークンインデックス
-	 * @param captures
-	 *            キャプチャ記録 (インデックス → トークンリスト)
 	 * @return マッチ成功時はマッチ終了インデックス (exclusive)、失敗時は -1
 	 */
-	private int matchRecursive(List<ConversionToken> pattern, int patIdx, List<String> tokens, int tokIdx,
-			Map<Integer, List<String>> captures) {
+	private int matchRecursive(List<ConversionToken> pattern, int patIdx, List<String> tokens, int tokIdx) {
 
 		// パターン末尾に達したら成功
 		if (patIdx == pattern.size()) {
@@ -368,22 +470,23 @@ public class PatternMatcher {
 
 		if (patToken.isAbstractParam()) {
 			// ABSTRACT_PARAM[nn]: 括弧深さを考慮したアンカー探索
-			return matchAbstractParam(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx, captures);
+			return matchAbstractParam(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx);
 		} else if (patToken.isAbstractTokenParam()) {
 			// ABSTRACT_TOKEN[nn]: 現在位置の1トークンだけをキャプチャ
-			return matchAbstractToken(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx, captures);
+			return matchAbstractToken(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx);
 		} else if (patToken.isReceiverParam()) {
 			// RECEIVER[nn]: postfix チェーンに限定したアンカー探索
-			return matchReceiverParam(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx, captures);
+			return matchReceiverParam(pattern, patIdx, patToken.getCaptureKey(), tokens, tokIdx);
 		} else {
 			// 具体トークン: 完全一致チェック
+			touch(tokIdx);
 			if (tokIdx >= tokens.size()) {
 				return -1;
 			}
 			if (!tokens.get(tokIdx).equals(patToken.getValue())) {
 				return -1;
 			}
-			return matchRecursive(pattern, patIdx + 1, tokens, tokIdx + 1, captures);
+			return matchRecursive(pattern, patIdx + 1, tokens, tokIdx + 1);
 		}
 	}
 
@@ -414,22 +517,20 @@ public class PatternMatcher {
 	 *            フラットトークンリスト
 	 * @param tokIdx
 	 *            現在のトークンインデックス
-	 * @param captures
-	 *            キャプチャ記録
 	 * @return マッチ成功時はマッチ終了インデックス (exclusive)、失敗時は -1
 	 */
 	private int matchAbstractParam(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
-			int tokIdx, Map<Integer, List<String>> captures) {
-		OptionalInt groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx, captures);
-		if (groupRef.isPresent())
-			return groupRef.getAsInt();
+			int tokIdx) {
+		int groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx);
+		if (groupRef != NOT_CAPTURED)
+			return groupRef;
 
 		int nextConcretePatIdx = findNextConcretePatIdx(pattern, patIdx + 1);
 		if (nextConcretePatIdx >= pattern.size()) {
-			return searchWithoutAnchor(pattern, patIdx, captureKey, tokens, tokIdx, captures,
+			return searchWithoutAnchor(pattern, patIdx, captureKey, tokens, tokIdx,
 					PatternMatcher::hasNoTopLevelComma);
 		}
-		return searchByAnchor(pattern, patIdx, captureKey, tokens, tokIdx, captures,
+		return searchByAnchor(pattern, patIdx, captureKey, tokens, tokIdx,
 				pattern.get(nextConcretePatIdx).getValue(), PatternMatcher::hasNoTopLevelComma);
 	}
 
@@ -456,27 +557,25 @@ public class PatternMatcher {
 	 *            フラットトークンリスト
 	 * @param tokIdx
 	 *            現在のトークンインデックス
-	 * @param captures
-	 *            キャプチャ記録
 	 * @return マッチ成功時はマッチ終了インデックス (exclusive)、失敗時は -1
 	 */
 	private int matchAbstractToken(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
-			int tokIdx, Map<Integer, List<String>> captures) {
-		OptionalInt groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx, captures);
-		if (groupRef.isPresent())
-			return groupRef.getAsInt();
+			int tokIdx) {
+		int groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx);
+		if (groupRef != NOT_CAPTURED)
+			return groupRef;
 
+		touch(tokIdx);
 		if (tokIdx >= tokens.size()) {
 			return -1;
 		}
-		List<String> candidate = new ArrayList<>(tokens.subList(tokIdx, tokIdx + 1));
-		Map<Integer, List<String>> trialCaptures = new HashMap<>(captures);
-		trialCaptures.put(captureKey, candidate);
-		int result = matchRecursive(pattern, patIdx + 1, tokens, tokIdx + 1, trialCaptures);
+		int mark = caps.len;
+		caps.push(captureKey, tokIdx, tokIdx + 1);
+		int result = matchRecursive(pattern, patIdx + 1, tokens, tokIdx + 1);
 		if (result >= 0) {
-			captures.putAll(trialCaptures);
 			return result;
 		}
+		caps.truncate(mark);
 		return -1;
 	}
 
@@ -530,20 +629,18 @@ public class PatternMatcher {
 	 *            フラットトークンリスト
 	 * @param tokIdx
 	 *            現在のトークンインデックス
-	 * @param captures
-	 *            キャプチャ記録
 	 * @return マッチ成功時はマッチ終了インデックス (exclusive)、失敗時は -1
 	 */
 	private int matchReceiverParam(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
-			int tokIdx, Map<Integer, List<String>> captures) {
+			int tokIdx) {
 		// RECEIVER は "." や "->" の直後から始まれない。
 		// これによりドットチェーン中間のメソッド名が誤ってレシーバーとして捕捉されることを防ぐ。
 		if (tokIdx > 0 && isDotOrArrow(tokens.get(tokIdx - 1)))
 			return -1;
 
-		OptionalInt groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx, captures);
-		if (groupRef.isPresent())
-			return groupRef.getAsInt();
+		int groupRef = tryGroupReference(pattern, patIdx, captureKey, tokens, tokIdx);
+		if (groupRef != NOT_CAPTURED)
+			return groupRef;
 
 		Predicate<List<String>> receiverFilter;
 		if (diagnosticMode) {
@@ -562,9 +659,9 @@ public class PatternMatcher {
 		}
 		int nextConcretePatIdx = findNextConcretePatIdx(pattern, patIdx + 1);
 		if (nextConcretePatIdx >= pattern.size()) {
-			return searchWithoutAnchor(pattern, patIdx, captureKey, tokens, tokIdx, captures, receiverFilter);
+			return searchWithoutAnchor(pattern, patIdx, captureKey, tokens, tokIdx, receiverFilter);
 		}
-		return searchByAnchor(pattern, patIdx, captureKey, tokens, tokIdx, captures,
+		return searchByAnchor(pattern, patIdx, captureKey, tokens, tokIdx,
 				pattern.get(nextConcretePatIdx).getValue(), receiverFilter);
 	}
 
@@ -655,6 +752,105 @@ public class PatternMatcher {
 	}
 
 	/**
+	 * ニアミス検出用に、トークン列を整数 ID の配列へ置き換えたもの。
+	 *
+	 * <p>
+	 * <strong>なぜ追加したか</strong>: ニアミス検出は「ルール数 × 全開始位置」で {@link #tryMatchGetDepth} を呼び、
+	 * 抽象トークン始まりのルールではアンカーが見つかるまで（なければ末尾まで）走査する。大きな関数では変換後の処理時間の
+	 * 大半をここが占めていた。同じ文字列に同じ ID を振っておけば、比較は整数の比較で済み、括弧の判定も前計算できる
+	 * （Rust 版がトークンを u32 に interning しているのと同じ）。走査の仕方と結果は {@link #tryMatchGetDepth} と同じ。
+	 * </p>
+	 */
+	public static final class InternedTokens {
+		private static final byte OTHER = 0;
+		private static final byte OPEN = 1;
+		private static final byte CLOSE = 2;
+		/** パターン中の抽象トークン（ABSTRACT_PARAM / ABSTRACT_TOKEN / RECEIVER）。 */
+		private static final int ABSTRACT = -2;
+		/** トークン列に現れない具体トークン（どのトークンとも一致しない）。 */
+		private static final int ABSENT = -1;
+
+		private final int[] ids;
+		private final byte[] brackets;
+		private final Map<String, Integer> table = new HashMap<>();
+		private final IdentityHashMap<ConversionRule, int[]> patterns = new IdentityHashMap<>();
+
+		public InternedTokens(List<String> tokens) {
+			ids = new int[tokens.size()];
+			brackets = new byte[tokens.size()];
+			for (int i = 0; i < ids.length; i++) {
+				String t = tokens.get(i);
+				ids[i] = table.computeIfAbsent(t, k -> table.size());
+				brackets[i] = BracketTokens.isOpen(t) ? OPEN : BracketTokens.isClose(t) ? CLOSE : OTHER;
+			}
+		}
+
+		public int size() {
+			return ids.length;
+		}
+
+		private int[] pattern(ConversionRule rule) {
+			return patterns.computeIfAbsent(rule, r -> {
+				List<ConversionToken> from = r.getFromTokens();
+				int[] p = new int[from.size()];
+				for (int i = 0; i < p.length; i++) {
+					ConversionToken t = from.get(i);
+					p[i] = t.isAbstractParam() || t.isAbstractTokenParam() || t.isReceiverParam() ? ABSTRACT
+							: table.getOrDefault(t.getValue(), ABSENT);
+				}
+				return p;
+			});
+		}
+	}
+
+	/**
+	 * {@link #tryMatchGetDepth(ConversionRule, List, int)} の整数 ID 版。結果は同じ。
+	 */
+	public int tryMatchGetDepth(ConversionRule rule, InternedTokens tokens, int startIdx) {
+		if (rule.getFromTokens().isEmpty() || startIdx >= tokens.size()) {
+			return 0;
+		}
+		return matchDepthInterned(tokens.pattern(rule), 0, tokens, startIdx);
+	}
+
+	/** {@link #matchDepthSimple} と同じ手順を整数 ID で行う。 */
+	private static int matchDepthInterned(int[] pattern, int patIdx, InternedTokens toks, int tokIdx) {
+		if (patIdx >= pattern.length) {
+			return pattern.length;
+		}
+		int[] ids = toks.ids;
+		if (tokIdx >= ids.length) {
+			return patIdx;
+		}
+		int pat = pattern[patIdx];
+		if (pat != InternedTokens.ABSTRACT) {
+			return ids[tokIdx] == pat ? matchDepthInterned(pattern, patIdx + 1, toks, tokIdx + 1) : patIdx;
+		}
+		int next = patIdx + 1;
+		while (next < pattern.length && pattern[next] == InternedTokens.ABSTRACT) {
+			next++;
+		}
+		if (next >= pattern.length) {
+			return pattern.length;
+		}
+		int anchor = pattern[next];
+		byte[] brackets = toks.brackets;
+		int depth = 0;
+		for (int i = tokIdx; i < ids.length; i++) {
+			if (depth == 0 && ids[i] == anchor) {
+				return matchDepthInterned(pattern, patIdx + 1, toks, i);
+			}
+			// BracketDepthTracker.track と同じ（深さ 0 での閉じ括弧は無視）
+			if (brackets[i] == InternedTokens.OPEN) {
+				depth++;
+			} else if (brackets[i] == InternedTokens.CLOSE && depth > 0) {
+				depth--;
+			}
+		}
+		return patIdx;
+	}
+
+	/**
 	 * パターンの {@code fromPatIdx} 以降で最初の具体トークン（抽象化トークンでない）のインデックスを返す。 見つからなければ
 	 * {@code pattern.size()} を返す。
 	 */
@@ -674,20 +870,25 @@ public class PatternMatcher {
 	 * 同じキャプチャキーが既にキャプチャ済みの場合、その内容と一致するかを検証する。
 	 * </p>
 	 *
-	 * @return {@code OptionalInt.empty()} = 未キャプチャ（探索続行）、 {@code of(-1)} =
-	 *         ミスマッチ、{@code of(n>=0)} = 成功（終了インデックス）
+	 * @return {@link #NOT_CAPTURED} = 未キャプチャ（探索続行）、 {@code -1} = ミスマッチ、{@code n>=0} = 成功（終了インデックス）
 	 */
-	private OptionalInt tryGroupReference(List<ConversionToken> pattern, int patIdx, int captureKey,
-			List<String> tokens, int tokIdx, Map<Integer, List<String>> captures) {
-		if (!captures.containsKey(captureKey))
-			return OptionalInt.empty();
-		List<String> expected = captures.get(captureKey);
-		int end = tokIdx + expected.size();
+	private int tryGroupReference(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
+			int tokIdx) {
+		int c = caps.find(captureKey);
+		if (c < 0)
+			return NOT_CAPTURED;
+		int expStart = caps.start(c);
+		int size = caps.end(c) - expStart;
+		int end = tokIdx + size;
+		touch(Math.min(end, tokens.size()));
 		if (end > tokens.size())
-			return OptionalInt.of(-1);
-		if (!tokens.subList(tokIdx, end).equals(expected))
-			return OptionalInt.of(-1);
-		return OptionalInt.of(matchRecursive(pattern, patIdx + 1, tokens, end, captures));
+			return -1;
+		// キャプチャ済みの範囲と同じトークン列が続くか（トークン列は試行中に変わらない）
+		for (int k = 0; k < size; k++) {
+			if (!tokens.get(tokIdx + k).equals(tokens.get(expStart + k)))
+				return -1;
+		}
+		return matchRecursive(pattern, patIdx + 1, tokens, end);
 	}
 
 	/**
@@ -695,18 +896,19 @@ public class PatternMatcher {
 	 * {@code c -> true} を渡すと ABSTRACT_PARAM 版と等価。
 	 */
 	private int searchWithoutAnchor(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
-			int tokIdx, Map<Integer, List<String>> captures, Predicate<List<String>> captureFilter) {
+			int tokIdx, Predicate<List<String>> captureFilter) {
 		for (int captureEnd = tokIdx; captureEnd <= tokens.size(); captureEnd++) {
-			List<String> candidate = new ArrayList<>(tokens.subList(tokIdx, captureEnd));
-			if (!captureFilter.test(candidate))
+			touch(captureEnd);
+			// フィルタは読むだけなのでコピーせずビューを渡す
+			if (!captureFilter.test(tokens.subList(tokIdx, captureEnd)))
 				continue;
-			Map<Integer, List<String>> trialCaptures = new HashMap<>(captures);
-			trialCaptures.put(captureKey, candidate);
-			int result = matchRecursive(pattern, patIdx + 1, tokens, captureEnd, trialCaptures);
+			int mark = caps.len;
+			caps.push(captureKey, tokIdx, captureEnd);
+			int result = matchRecursive(pattern, patIdx + 1, tokens, captureEnd);
 			if (result >= 0) {
-				captures.putAll(trialCaptures);
 				return result;
 			}
+			caps.truncate(mark);
 		}
 		return -1;
 	}
@@ -722,33 +924,37 @@ public class PatternMatcher {
 	 * </p>
 	 */
 	private int searchByAnchor(List<ConversionToken> pattern, int patIdx, int captureKey, List<String> tokens,
-			int tokIdx, Map<Integer, List<String>> captures, String anchorValue,
+			int tokIdx, String anchorValue,
 			Predicate<List<String>> captureFilter) {
 		BracketDepthTracker tracker = new BracketDepthTracker();
 		for (int i = tokIdx; i < tokens.size(); i++) {
+			touch(i);
 			String t = tokens.get(i);
 			if (tracker.atSurface() && t.equals(anchorValue)) {
-				List<String> candidate = new ArrayList<>(tokens.subList(tokIdx, i));
-				if (captureFilter.test(candidate)) {
-					Map<Integer, List<String>> trialCaptures = new HashMap<>(captures);
-					trialCaptures.put(captureKey, candidate);
-					int result = matchRecursive(pattern, patIdx + 1, tokens, i, trialCaptures);
+				// フィルタは読むだけなのでコピーせずビューを渡す
+				if (captureFilter.test(tokens.subList(tokIdx, i))) {
+					int mark = caps.len;
+					caps.push(captureKey, tokIdx, i);
+					int result = matchRecursive(pattern, patIdx + 1, tokens, i);
 					if (result >= 0) {
-						captures.putAll(trialCaptures);
 						return result;
 					}
+					caps.truncate(mark);
 				}
 			}
 			// depth 0 で文境界（;）またはブロック開始（{）に達したら探索終了。
 			// RECEIVER/ABSTRACT_PARAM は `;` を跨げない（ReceiverCapturePolicy が depth 0 の `;`
 			// を拒否）。`{` 到達時も既存ルールでは跨ぎが不要なため早期終了で正確性が保たれる。
+			// 打ち切り時は読んだのが i までなので、末尾まで読んだ扱い（下の touch）にしないよう直接返す
 			if (tracker.atSurface() && (";".equals(t) || "{".equals(t))) {
-				break;
+				return -1;
 			}
 			if (!tracker.track(t) && !t.equals(anchorValue)) {
-				break;
+				return -1;
 			}
 		}
+		// 末尾まで探索した: 後ろにトークンが増えれば結果が変わりうる
+		touch(tokens.size());
 		return -1;
 	}
 

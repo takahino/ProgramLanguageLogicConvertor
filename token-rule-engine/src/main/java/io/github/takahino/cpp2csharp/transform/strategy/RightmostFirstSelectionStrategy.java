@@ -114,6 +114,7 @@
 
 package io.github.takahino.cpp2csharp.transform.strategy;
 
+import io.github.takahino.cpp2csharp.matcher.BracketTokens;
 import io.github.takahino.cpp2csharp.matcher.MatchResult;
 import io.github.takahino.cpp2csharp.rule.ConversionRule;
 
@@ -121,7 +122,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
 
@@ -141,8 +141,6 @@ import java.util.stream.Collectors;
  */
 public class RightmostFirstSelectionStrategy implements MatchSelectionStrategy {
 
-	private static final Set<String> OPEN_BRACKETS = Set.of("(", "[", "{");
-	private static final Set<String> CLOSE_BRACKETS = Set.of(")", "]", "}");
 
 	private static final String STRATEGY_NAME = "RightmostFirstSelectionStrategy";
 
@@ -252,7 +250,7 @@ public class RightmostFirstSelectionStrategy implements MatchSelectionStrategy {
 	/** キャプチャトークン列が開き括弧または閉じ括弧で始まるかを判定する。 */
 	private static boolean startsWithBracket(List<String> tokens) {
 		String first = tokens.get(0);
-		return OPEN_BRACKETS.contains(first) || CLOSE_BRACKETS.contains(first);
+		return BracketTokens.isOpen(first) || BracketTokens.isClose(first);
 	}
 
 	/**
@@ -272,11 +270,11 @@ public class RightmostFirstSelectionStrategy implements MatchSelectionStrategy {
 		boolean hasDotAtDepthZero = false;
 		boolean hasParenAtDepthZero = false;
 		for (String t : tokens) {
-			if (OPEN_BRACKETS.contains(t)) {
+			if (BracketTokens.isOpen(t)) {
 				if (depth == 0)
 					hasParenAtDepthZero = true;
 				depth++;
-			} else if (CLOSE_BRACKETS.contains(t)) {
+			} else if (BracketTokens.isClose(t)) {
 				if (depth > 0)
 					depth--;
 			} else if (depth == 0) {
@@ -328,9 +326,9 @@ public class RightmostFirstSelectionStrategy implements MatchSelectionStrategy {
 		int depth = 0;
 		for (int i = openIdx + 1; i < closeIdx; i++) {
 			String t = slice.get(i);
-			if (OPEN_BRACKETS.contains(t)) {
+			if (BracketTokens.isOpen(t)) {
 				depth++;
-			} else if (CLOSE_BRACKETS.contains(t)) {
+			} else if (BracketTokens.isClose(t)) {
 				if (depth > 0)
 					depth--;
 			} else if (depth == 0 && ",".equals(t)) {
